@@ -1068,7 +1068,7 @@ async function exportPdf(mode){
         else if (c === 'rate_limited') toast('A save is already waiting for you — answer it first', 5000);
         else if (c === 'host_unavailable') toast('This app can’t save files here — open the page in a browser or on a computer', 6000);
         else ask('Saving files from this page is only open to members of the sender’s Claude organisation, so it can’t save the PDF for you here.\n\n'
-          + 'Ask whoever shared it for the offline copy (LabelSheetMaker.html). It opens in any browser, needs no account or internet, and can download and print.', 'OK', true);
+          + 'Use the free version instead, which downloads and prints for everyone, with no account:\nrokr1590.github.io/label-sheet-maker', 'OK', true);
       }
       return;
     }
