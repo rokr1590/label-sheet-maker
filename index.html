@@ -665,18 +665,63 @@ function plan(items, landscape, cols, rows){
   const r = shelfPack(items, s, cols, W, H, m, g);
   return { landscape, cols, rows, s, ...r };
 }
-function packDocs(items, landscape, firstPage, mayTurn){
-  const [a,b] = PAPERS[S.paper] || PAPERS.A4, W = landscape ? b : a, H = landscape ? a : b;
-  const m = S.margin*MM, g = S.gap*MM;
-  let page = firstPage, y = m; const out = [];
-  for (const it of items){
-    const { s0, s1 } = docFit(it.l, landscape);
-    const rot = mayTurn && s1 > s0*1.1 ? 1 : 0, s = rot ? s1 : s0;
-    const w = (rot ? it.h : it.w)*s, h = (rot ? it.w : it.h)*s;
-    if (y + h > H - m + .01 && y > m){ page++; y = m; }
-    out.push({ it, page, x:(W-w)/2, y, s, rot }); y += h + g;
+const DOC_MIN_SPARE = 1.5;   // a manifest goes into spare room on a label sheet only if it is still at least this big (text ≈ 5 pt+)
+// turn a manifest so its long side runs along the sheet's long side
+const docRot = (it, W, H) => ((it.w >= it.h) === (W >= H)) ? 0 : 1;
+// biggest scale at which a w×h box fits in the free room of one sheet, and where (grid of ~1 mm cells, keeping the gap to other items)
+function spareSpot(boxes, w, h, W, H, m, g, cap){
+  const c = MM, nx = Math.floor((W-2*m)/c), ny = Math.floor((H-2*m)/c);
+  const busy = new Uint8Array(nx*ny);
+  for (const b of boxes){
+    const i0 = Math.max(0, Math.floor((b.x-g-m)/c)), i1 = Math.min(nx, Math.ceil((b.x+b.w+g-m)/c));
+    const j0 = Math.max(0, Math.floor((b.y-g-m)/c)), j1 = Math.min(ny, Math.ceil((b.y+b.h+g-m)/c));
+    for (let j = j0; j < j1; j++) busy.fill(1, j*nx+i0, j*nx+i1);
   }
-  return { out, pages: items.length ? page+1 : firstPage };
+  const hist = new Int32Array(nx+1); let best = null;
+  for (let j = 0; j < ny; j++){
+    for (let i = 0; i < nx; i++) hist[i] = busy[j*nx+i] ? 0 : hist[i]+1;
+    const st = [];
+    for (let i = 0; i <= nx; i++){
+      const hi = i < nx ? hist[i] : 0;
+      while (st.length && hist[st[st.length-1]] >= hi){
+        const k = st.pop(), hh = hist[k]; if (!hh) continue;
+        const left = st.length ? st[st.length-1]+1 : 0, rw = (i-left)*c, rh = hh*c;
+        const sc = Math.min(cap, rw/w, rh/h);
+        if (!best || sc > best.s + 1e-6) best = { s:sc, x:m+left*c, y:m+(j-hh+1)*c, rw, rh };
+      }
+      st.push(i);
+    }
+  }
+  if (best){ best.x += (best.rw - w*best.s)/2; best.y += (best.rh - h*best.s)/2; }   // centre it in that room
+  return best;
+}
+// place manifests for a label plan: spare room on the label sheets first, then sheets of their own (side by side where they fit)
+function placeDocs(docs, lp){
+  const [a,b] = PAPERS[S.paper] || PAPERS.A4, W = lp.landscape ? b : a, H = lp.landscape ? a : b;
+  const m = S.margin*MM, g = S.gap*MM, uw = W-2*m, uh = H-2*m;
+  const boxes = Array.from({ length: lp.pages }, () => []);
+  for (const o of lp.out){ const t = o.rot % 2; boxes[o.page].push({ x:o.x, y:o.y, w:(t ? o.it.h : o.it.w)*o.s, h:(t ? o.it.w : o.it.h)*o.s }); }
+  const out = [], rest = [];
+  for (const it of docs){
+    const rot = docRot(it, W, H), w = rot ? it.h : it.w, h = rot ? it.w : it.h;
+    const own = Math.min(DOC_MAX_SCALE, uw/w, uh/h), need = Math.min(DOC_MIN_SPARE, own);
+    let pick = null;
+    for (let pg = 0; pg < boxes.length; pg++){
+      const sp = spareSpot(boxes[pg], w, h, W, H, m, g, DOC_MAX_SCALE);
+      if (sp && sp.s + 1e-6 >= need && (!pick || sp.s > pick.s + 1e-6)) pick = { ...sp, page:pg };
+    }
+    if (pick){ out.push({ it, page:pick.page, x:pick.x, y:pick.y, s:pick.s, rot, spare:true }); boxes[pick.page].push({ x:pick.x, y:pick.y, w:w*pick.s, h:h*pick.s }); }
+    else rest.push({ it, rot, w, h, s:own });
+  }
+  // own sheets: shelf-pack the rest, each at its own full size
+  let page = lp.pages, x = m, y = m, rowH = 0, any = false;
+  for (const r of rest){
+    const w = r.w*r.s, h = r.h*r.s;
+    if (any && x + w > W - m + .01){ x = m; y += rowH + g; rowH = 0; }
+    if (any && y + h > H - m + .01){ page++; x = m; y = m; rowH = 0; }
+    out.push({ it:r.it, page, x, y, s:r.s, rot:r.rot }); x += w + g; rowH = Math.max(rowH, h); any = true;
+  }
+  return { out, pages: rest.length ? page+1 : lp.pages };
 }
 // every grid at every orientation, for the labels (manifests go on their own sheets after them)
 function allPlans(items){
@@ -687,15 +732,16 @@ function allPlans(items){
 }
 const beats = (a, b) => !b || a.pages < b.pages || (a.pages === b.pages && a.s > b.s + 1e-6)
   || (a.pages === b.pages && Math.abs(a.s-b.s) < 1e-6 && a.landscape === S.landscape && b.landscape !== S.landscape);
-function pickBest(plans, minS){
+function pickBest(plans, minS, docs){
   let best = null, fallback = null;
+  if (docs && docs.length) plans = plans.map(q => ({ ...q, labelPages:q.pages, pages:placeDocs(docs, q).pages }));
   for (const q of plans){
     if (q.s + 1e-6 >= minS && beats(q, best)) best = q;
     if (!fallback || q.s > fallback.s + 1e-6) fallback = q;
   }
-  return { best: best || fallback, fitted: !!best };
+  const r = best || fallback;
+  return { best: r && r.labelPages != null ? { ...r, pages:r.labelPages } : r, fitted: !!best };
 }
-const docSheets = (docs, ls) => docs.length ? packDocs(docs, ls, 0, true).pages : 0;
 // the choices worth showing: for each sheet count, the biggest size; drop any that a bigger size on as few sheets beats
 let recCache = { key:'', list:[] };
 function recommendations(){
@@ -705,13 +751,13 @@ function recommendations(){
   if (recCache.key === key) return recCache.list;
   const byPages = new Map();
   for (const q of allPlans(items)){
-    const total = q.pages + docSheets(docs, q.landscape), cur = byPages.get(total);
+    const total = docs.length ? placeDocs(docs, q).pages : q.pages, cur = byPages.get(total);
     if (q.s >= .45 && (!cur || beats({...q, pages:total}, {...cur, pages:total}))) byPages.set(total, { ...q, total });
   }
   let list = [...byPages.values()].sort((a, b) => a.total - b.total);
   list = list.filter((q, i, arr) => !arr.slice(0, i).some(o => o.s >= q.s - 1e-6));   // fewer sheets at the same or bigger size wins
-  const pick = pickBest(allPlans(items), S.minScale/100).best;
-  const recTotal = pick.pages + docSheets(docs, pick.landscape);
+  const pick = pickBest(allPlans(items), S.minScale/100, docs).best;
+  const recTotal = docs.length ? placeDocs(docs, pick).pages : pick.pages;
   let ri = list.findIndex(q => q.total === recTotal); if (ri < 0) ri = 0;
   list.forEach((q, i) => q.rec = i === ri);
   // keep the recommended one, the next smaller-but-fewer-sheets choice, and the larger ones after it
@@ -722,13 +768,14 @@ function recommendations(){
 function applyPlan(best, quiet, mode){
   const all = expandedItems(), items = all.filter(i => !i.l.doc), docs = all.filter(i => i.l.doc);
   snap(); handTuned = false;
-  const d = packDocs(docs, best.landscape, best.pages, items.length > 0);
+  const d = placeDocs(docs, best);
   S.landscape = best.landscape; S.pageCount = d.pages; if (best.s) S.lastScale = best.s;
   S.placements = [...best.out, ...d.out].map(o => ({ id:nid(), labelId:o.it.l.id, page:o.page, x:o.x, y:o.y, s:o.s, rot:o.rot || 0 }));
   S.sel = null; syncInputs(); render();
   const n = all.length, used = d.pages, how = [];
   if (items.length) how.push(`labels at ${Math.round(best.s*100)}%`);
-  if (docs.length) how.push(`manifests enlarged to ${Math.round(Math.min(...d.out.map(o => o.s))*100)}%`);
+  const docOut = d.out.filter(o => o.it.l.doc), spare = docOut.filter(o => o.spare).length;
+  if (docs.length) how.push(`manifest${docs.length>1?'s':''} at ${Math.round(Math.min(...docOut.map(o => o.s))*100)}%` + (spare ? `, ${spare === docs.length ? '' : spare+' '}fitted into spare room` : ''));
   const saved = n - used;
   if (!quiet || mode === 'best')
     toast(`${n} item${n>1?'s':''} → ${used} sheet${used>1?'s':''} (${how.join(', ')})` + (saved > 0 ? ` · saves ${saved} sheet${saved>1?'s':''}` : ''), 4500);
@@ -743,7 +790,7 @@ function autoArrange(mode, quiet){
   } else if (mode === 'grid'){
     best = plan(items, S.landscape, Math.max(1, +S.cols|0), Math.max(1, +S.rows|0));
   } else {
-    const r = pickBest(allPlans(items), S.minScale/100); best = r.best;
+    const r = pickBest(allPlans(items), S.minScale/100, docs); best = r.best;
     if (!r.fitted && !quiet) toast(`Couldn't fit within ${S.minScale}% minimum — used ${Math.round(best.s*100)}%`, 5000);
   }
   if (best) applyPlan(best, quiet, mode);
