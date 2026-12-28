@@ -171,6 +171,11 @@ kbd{font:11px ui-monospace,Consolas,monospace;background:var(--panel2);border:1p
         <label class="f">Rows<input type="number" id="rows" min="1" max="8"></label>
       </div>
       <button id="btnGrid">Arrange as grid</button>
+      <div class="grid2">
+        <label class="f">Manifest<select id="docDir"><option value="across">Upright</option><option value="along">Along long side</option></select></label>
+        <label class="f">Manifest at least<div class="row"><input type="number" id="docMin" min="50" max="300" step="10"><span style="flex:0 0 auto;align-self:center">%</span></div></label>
+      </div>
+      <div class="hint">Manifests go into spare room on a label sheet if they can stay this big; otherwise they get a sheet of their own.</div>
       <button id="btnClearSheet">Empty the sheets</button>
     </section>
 
@@ -300,7 +305,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(
   new Blob([$('pdfWorkerSrc').textContent], { type: 'text/javascript' }));
 
 /* ---------------- state ---------------- */
-const DEFAULTS = { paper:'A4', landscape:false, margin:6, gap:2, pad:1.5, trim:true, outline:true, minScale:70, cols:2, rows:2 };
+const DEFAULTS = { paper:'A4', landscape:false, margin:6, gap:2, pad:1.5, trim:true, outline:true, minScale:70, cols:2, rows:2, docDir:'across', docMin:100 };
 const S = {
   ...DEFAULTS,
   sources: new Map(),       // id -> {name, bytes}
@@ -631,6 +636,13 @@ function findSpot(w, h){
   return { page:S.pageCount, x:m, y:m, newPage:true };
 }
 function addPlacement(label, at){
+  if (label.doc && !at){
+    const lp = { landscape:S.landscape, pages:S.pageCount, out:S.placements.map(p => { const l = labelById(p.labelId), c = cropOf(l); return { it:{ l, w:c.w, h:c.h }, page:p.page, x:p.x, y:p.y, s:p.s, rot:p.rot }; }) };
+    const c = cropOf(label), o = placeDocs([{ l:label, w:c.w, h:c.h }], lp).out[0];
+    if (o.page >= S.pageCount) S.pageCount = o.page + 1;
+    const p = { id:nid(), labelId:label.id, page:o.page, x:o.x, y:o.y, s:o.s, rot:o.rot };
+    S.placements.push(p); S.sel = p.id; return p;
+  }
   const s = defaultScaleFor(label), c = cropOf(label);
   const p = { id:nid(), labelId:label.id, page:0, x:0, y:0, s, rot:0 };
   if (at){ Object.assign(p, at); }
@@ -665,9 +677,8 @@ function plan(items, landscape, cols, rows){
   const r = shelfPack(items, s, cols, W, H, m, g);
   return { landscape, cols, rows, s, ...r };
 }
-const DOC_MIN_SPARE = 1.5;   // a manifest goes into spare room on a label sheet only if it is still at least this big (text ≈ 5 pt+)
-// turn a manifest so its long side runs along the sheet's long side
-const docRot = (it, W, H) => ((it.w >= it.h) === (W >= H)) ? 0 : 1;
+// which way a manifest lies: 'across' = upright, reading left to right; 'along' = long side along the sheet's long side
+const docRot = (it, W, H, dir) => dir === 'along' ? (((it.w >= it.h) === (W >= H)) ? 0 : 1) : (it.w >= it.h ? 0 : 1);
 // biggest scale at which a w×h box fits in the free room of one sheet, and where (grid of ~1 mm cells, keeping the gap to other items)
 function spareSpot(boxes, w, h, W, H, m, g, cap){
   const c = MM, nx = Math.floor((W-2*m)/c), ny = Math.floor((H-2*m)/c);
@@ -702,15 +713,22 @@ function placeDocs(docs, lp){
   const boxes = Array.from({ length: lp.pages }, () => []);
   for (const o of lp.out){ const t = o.rot % 2; boxes[o.page].push({ x:o.x, y:o.y, w:(t ? o.it.h : o.it.w)*o.s, h:(t ? o.it.w : o.it.h)*o.s }); }
   const out = [], rest = [];
+  const dir = S.docDir === 'along' ? 'along' : 'across', other = dir === 'along' ? 'across' : 'along';
   for (const it of docs){
-    const rot = docRot(it, W, H), w = rot ? it.h : it.w, h = rot ? it.w : it.h;
-    const own = Math.min(DOC_MAX_SCALE, uw/w, uh/h), need = Math.min(DOC_MIN_SPARE, own);
+    const rot = docRot(it, W, H, dir), w = rot ? it.h : it.w, h = rot ? it.w : it.h;
+    const own = Math.min(DOC_MAX_SCALE, uw/w, uh/h);
+    // spare room on a label sheet: the chosen direction first, then the other way round, as long as it stays at least docMin
     let pick = null;
-    for (let pg = 0; pg < boxes.length; pg++){
-      const sp = spareSpot(boxes[pg], w, h, W, H, m, g, DOC_MAX_SCALE);
-      if (sp && sp.s + 1e-6 >= need && (!pick || sp.s > pick.s + 1e-6)) pick = { ...sp, page:pg };
+    for (const d of [dir, other]){
+      const r = docRot(it, W, H, d), dw = r ? it.h : it.w, dh = r ? it.w : it.h;
+      const need = Math.min((S.docMin || 100)/100, Math.min(DOC_MAX_SCALE, uw/dw, uh/dh));
+      for (let pg = 0; pg < boxes.length; pg++){
+        const sp = spareSpot(boxes[pg], dw, dh, W, H, m, g, DOC_MAX_SCALE);
+        if (sp && sp.s + 1e-6 >= need && (!pick || sp.s > pick.s + 1e-6)) pick = { ...sp, page:pg, rot:r, dw, dh };
+      }
+      if (pick) break;
     }
-    if (pick){ out.push({ it, page:pick.page, x:pick.x, y:pick.y, s:pick.s, rot, spare:true }); boxes[pick.page].push({ x:pick.x, y:pick.y, w:w*pick.s, h:h*pick.s }); }
+    if (pick){ out.push({ it, page:pick.page, x:pick.x, y:pick.y, s:pick.s, rot:pick.rot, spare:true }); boxes[pick.page].push({ x:pick.x, y:pick.y, w:pick.dw*pick.s, h:pick.dh*pick.s }); }
     else rest.push({ it, rot, w, h, s:own });
   }
   // own sheets: shelf-pack the rest, each at its own full size
@@ -721,7 +739,8 @@ function placeDocs(docs, lp){
     if (any && y + h > H - m + .01){ page++; x = m; y = m; rowH = 0; }
     out.push({ it:r.it, page, x, y, s:r.s, rot:r.rot }); x += w + g; rowH = Math.max(rowH, h); any = true;
   }
-  return { out, pages: rest.length ? page+1 : lp.pages };
+  const docS = out.length ? Math.min(...out.map(o => o.s)) : 0;
+  return { out, pages: rest.length ? page+1 : lp.pages, docS };
 }
 // every grid at every orientation, for the labels (manifests go on their own sheets after them)
 function allPlans(items){
@@ -731,10 +750,11 @@ function allPlans(items){
   return out;
 }
 const beats = (a, b) => !b || a.pages < b.pages || (a.pages === b.pages && a.s > b.s + 1e-6)
-  || (a.pages === b.pages && Math.abs(a.s-b.s) < 1e-6 && a.landscape === S.landscape && b.landscape !== S.landscape);
+  || (a.pages === b.pages && Math.abs(a.s-b.s) < 1e-6 && (a.docS || 0) > (b.docS || 0) + 1e-6)
+  || (a.pages === b.pages && Math.abs(a.s-b.s) < 1e-6 && Math.abs((a.docS || 0)-(b.docS || 0)) < 1e-6 && a.landscape === S.landscape && b.landscape !== S.landscape);
 function pickBest(plans, minS, docs){
   let best = null, fallback = null;
-  if (docs && docs.length) plans = plans.map(q => ({ ...q, labelPages:q.pages, pages:placeDocs(docs, q).pages }));
+  if (docs && docs.length) plans = plans.map(q => { const d = placeDocs(docs, q); return { ...q, labelPages:q.pages, pages:d.pages, docS:d.docS }; });
   for (const q of plans){
     if (q.s + 1e-6 >= minS && beats(q, best)) best = q;
     if (!fallback || q.s > fallback.s + 1e-6) fallback = q;
@@ -747,12 +767,12 @@ let recCache = { key:'', list:[] };
 function recommendations(){
   const all = expandedItems(), items = all.filter(i => !i.l.doc), docs = all.filter(i => i.l.doc);
   if (!items.length) return [];
-  const key = JSON.stringify([all.map(i => [i.l.id, Math.round(i.w), Math.round(i.h)]), S.paper, S.landscape, S.margin, S.gap, S.minScale]);
+  const key = JSON.stringify([all.map(i => [i.l.id, Math.round(i.w), Math.round(i.h)]), S.paper, S.landscape, S.margin, S.gap, S.minScale, S.docDir, S.docMin]);
   if (recCache.key === key) return recCache.list;
   const byPages = new Map();
   for (const q of allPlans(items)){
-    const total = docs.length ? placeDocs(docs, q).pages : q.pages, cur = byPages.get(total);
-    if (q.s >= .45 && (!cur || beats({...q, pages:total}, {...cur, pages:total}))) byPages.set(total, { ...q, total });
+    const d = docs.length ? placeDocs(docs, q) : null, total = d ? d.pages : q.pages, cur = byPages.get(total);
+    if (q.s >= .45 && (!cur || beats({...q, pages:total, docS:d && d.docS}, {...cur, pages:total}))) byPages.set(total, { ...q, total, docS:d && d.docS });
   }
   let list = [...byPages.values()].sort((a, b) => a.total - b.total);
   list = list.filter((q, i, arr) => !arr.slice(0, i).some(o => o.s >= q.s - 1e-6));   // fewer sheets at the same or bigger size wins
@@ -1008,6 +1028,7 @@ function syncInputs(){
   $('margin').value = S.margin; $('gap').value = S.gap; $('pad').value = S.pad;
   $('trim').checked = S.trim; $('outline').checked = S.outline;
   $('minScale').value = S.minScale; $('cols').value = S.cols; $('rows').value = S.rows;
+  $('docDir').value = S.docDir; $('docMin').value = S.docMin;
 }
 const bindNum = (id, key, lo, hi) => $(id).addEventListener('change', e => {
   let v = parseFloat(e.target.value); if (isNaN(v)) v = DEFAULTS[key]; v = Math.min(hi, Math.max(lo, v));
@@ -1015,6 +1036,9 @@ const bindNum = (id, key, lo, hi) => $(id).addEventListener('change', e => {
 });
 bindNum('margin','margin',0,30); bindNum('gap','gap',0,30); bindNum('pad','pad',0,10);
 bindNum('minScale','minScale',30,100); bindNum('cols','cols',1,8); bindNum('rows','rows',1,8);
+const rearrangeIfAuto = () => { if (S.placements.length && !handTuned) autoArrange('best', true); };
+bindNum('docMin','docMin',50,300); $('docMin').addEventListener('change', rearrangeIfAuto);
+$('docDir').addEventListener('change', e => { S.docDir = e.target.value; saveSettings(); rearrangeIfAuto(); });
 $('paper').addEventListener('change', e => { snap(); S.paper = e.target.value; saveSettings(); render(); });
 $('orient').addEventListener('change', e => { snap(); S.landscape = e.target.value === 'l'; saveSettings(); render(); });
 $('trim').addEventListener('change', e => { snap(); S.trim = e.target.checked; saveSettings(); render(); });
