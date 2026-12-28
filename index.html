@@ -1055,7 +1055,9 @@ async function exportPdf(mode){
   if (!S.placements.length) return toast('Nothing on the sheets yet');
   await initCaps();
   if (S.placements.some(isBad) && !(await ask('Some labels overlap or go off the paper. Export anyway?', 'Export anyway'))) return;
-  const early = mode === 'print' && IS_SAFARI ? window.open('', '_blank') : null;
+  // open the tab during the click, before the slow PDF build, so pop-up blockers allow it (not for file://, where a blank tab can't be pointed at the PDF)
+  const early = mode === 'print' && !DL && (IS_SAFARI || /^https?:$/.test(location.protocol)) ? window.open('', '_blank') : null;
+  if (early){ try { early.document.title = 'Building label sheet…'; early.document.body.textContent = 'Building your label sheet…'; } catch (e){} }
   busy(true, 'Building PDF…');
   try {
     const blob = await buildPdf(), name = `label-sheets-${today()}.pdf`;
